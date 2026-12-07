@@ -83,3 +83,19 @@ def refresh_upstream_schedule(sender, request=None, **kwargs):
 def clear_copied_sync_state(sender, **kwargs):
     sender.settings.delete("downstream_last_sync")
     sender.settings.delete("upstream_last_sync")
+
+
+@receiver(activitylog_display, dispatch_uid="pretalx_downstream_activitylog_display")
+def activitylog_display_receiver(sender, activitylog, **kwargs):
+    names = {
+        "pretalx_downstream.settings.update": _(
+            "The upstream sync settings have been modified."
+        ),
+        "pretalx_downstream.submission.create": _(
+            "The session has been imported from the upstream schedule."
+        ),
+        "pretalx_downstream.submission.update": _(
+            "The session has been updated from the upstream schedule."
+        ),
+    }
+    return names.get(activitylog.action_type)

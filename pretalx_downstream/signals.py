@@ -1,21 +1,68 @@
 import datetime as dt
+from logging import getLogger
 
+from django.db.models import Count
 from django.dispatch import receiver
 from django.utils.timezone import now
-from django_scopes import scope
+from django.utils.translation import gettext_lazy as _
+from django_scopes import scope, scopes_disabled
 
 from pretalx.common.models.settings import hierarkey
-from pretalx.common.signals import periodic_task
+from pretalx.common.signals import activitylog_display, periodic_task
 from pretalx.event.models import Event
 from pretalx.orga.signals import event_copy_data
 
-from .tasks import task_refresh_upstream_schedule
+from .models import UpstreamResult
+from .tasks import get_last_sync, task_refresh_upstream_schedule
 
-hierarkey.add_default("downstream_interval", 15)
+logger = getLogger("pretalx_downstream")
+
+hierarkey.add_default("downstream_interval", 15, int)
 hierarkey.add_default("downstream_checking_time", "event")
 
 
-@receiver(periodic_task)
+def _refresh_event(event, _now):
+    if not event.settings.downstream_upstream_url:
+        return
+
+    if not _now < (event.datetime_to + dt.timedelta(days=1)):
+        return
+
+    if not (
+        event.settings.downstream_checking_time == "always"
+        or event.datetime_from < _now
+    ):
+        return
+
+    try:
+        interval = int(event.settings.downstream_interval)
+    except TypeError:
+        interval = 5
+
+    interval = dt.timedelta(minutes=interval)
+    last_pulled = get_last_sync(event)
+
+    if not last_pulled or _now - last_pulled > interval:
+        task_refresh_upstream_schedule.apply_async(
+            kwargs={"event_slug": event.slug}, ignore_result=True
+        )
+
+
+def _clean_up_results():
+    with scopes_disabled():
+        crowded_events = (
+            UpstreamResult.objects.values("event")
+            .annotate(result_count=Count("id"))
+            .filter(result_count__gt=3)
+            .values_list("event", flat=True)
+        )
+        for event_id in crowded_events:
+            results = UpstreamResult.objects.filter(event_id=event_id)
+            keep = list(results.order_by("-timestamp").values_list("pk", flat=True)[:3])
+            results.exclude(pk__in=keep).delete()
+
+
+@receiver(periodic_task, dispatch_uid="pretalx_downstream_periodic_task")
 def refresh_upstream_schedule(sender, request=None, **kwargs):
     _now = now()
     events = Event.objects.with_plugin("pretalx_downstream").filter(
@@ -23,42 +70,16 @@ def refresh_upstream_schedule(sender, request=None, **kwargs):
     )
     for event in events:
         with scope(event=event):
-            if not event.settings.downstream_upstream_url:
-                continue
-
-            if not _now < (event.datetime_to + dt.timedelta(days=1)):
-                continue
-
-            if not (
-                event.settings.downstream_checking_time == "always"
-                or event.datetime_from < _now
-            ):
-                continue
-
             try:
-                interval = int(event.settings.downstream_interval)
-            except TypeError:
-                interval = 5
-
-            interval = dt.timedelta(minutes=interval)
-            last_pulled = event.settings.upstream_last_sync
-
-            if (
-                not last_pulled
-                or _now - dt.datetime.strptime(last_pulled, "%Y-%m-%dT%H:%M:%S.%f%z")
-                > interval
-            ):
-                task_refresh_upstream_schedule.apply_async(
-                    kwargs={"event_slug": event.slug}, ignore_result=True
+                _refresh_event(event, _now)
+            except Exception:  # noqa: BLE001 -- one broken event must not stop the others
+                logger.exception(
+                    "Could not refresh upstream schedule of %s", event.slug
                 )
-
-            if event.upstream_results.count() > 3:
-                latest_three = list(event.upstream_results.order_by("-timestamp")[:3])
-                event.upstream_results.filter(
-                    timestamp__lt=latest_three[-1].timestamp
-                ).delete()
+    _clean_up_results()
 
 
-@receiver(event_copy_data, dispatch_uid="downstream_copy_data")
+@receiver(event_copy_data, dispatch_uid="pretalx_downstream_copy_data")
 def clear_copied_sync_state(sender, **kwargs):
+    sender.settings.delete("downstream_last_sync")
     sender.settings.delete("upstream_last_sync")

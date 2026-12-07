@@ -5,6 +5,7 @@ from unittest.mock import MagicMock, patch
 from xml.etree import ElementTree as ET
 
 import pytest
+import urllib3
 from django.apps import apps
 from django.core.management import call_command
 from django.db.utils import IntegrityError
@@ -12,6 +13,7 @@ from django.urls import reverse
 from django.utils.timezone import now
 from django_scopes import scope, scopes_disabled
 
+from pretalx.common.models import ActivityLog
 from pretalx.event.domain.event import copy_event_data, initialise_event
 from pretalx.event.domain.plugins import enable_plugin
 from pretalx.event.models import Event
@@ -29,6 +31,7 @@ from pretalx_downstream.models import ImportedSubmission, UpstreamResult
 from pretalx_downstream.signals import refresh_upstream_schedule
 from pretalx_downstream.tasks import (
     _create_user,
+    get_last_sync,
     process_frab,
     task_refresh_upstream_schedule,
 )
@@ -95,31 +98,49 @@ def test_orga_can_access_settings(orga_client, event):
 
 
 @pytest.mark.django_db
-def test_reviewer_cannot_access_settings(review_client, event):
-    response = review_client.get(
-        reverse(SETTINGS_URL_NAME, kwargs={"event": event.slug})
-    )
-    assert response.status_code == 404
+@pytest.mark.parametrize(
+    ("user_kind", "expected"),
+    (("anonymous", 302), ("no_access", 404), ("reviewer", 404)),
+)
+def test_settings_forbidden(client, event, review_user, user_kind, expected):
+    if user_kind == "reviewer":
+        client.force_login(review_user)
+    elif user_kind == "no_access":
+        with scopes_disabled():
+            user = User.objects.create_user(
+                password="otherpassw0rd",
+                email="other@example.org",
+                name="Other User",
+                email_verification_state=EmailVerificationState.VERIFIED,
+            )
+        client.force_login(user)
+    response = client.get(reverse(SETTINGS_URL_NAME, kwargs={"event": event.slug}))
+    assert response.status_code == expected
 
 
 @pytest.mark.django_db
 def test_orga_can_save_settings(orga_client, event):
     url = reverse(SETTINGS_URL_NAME, kwargs={"event": event.slug})
-    response = orga_client.post(
-        url,
-        {
-            "downstream_upstream_url": "https://example.com/schedule.xml",
-            "downstream_interval": "10",
-            "downstream_checking_time": "always",
-            "downstream_discard_after": "",
-            "action": "save",
-        },
-        follow=True,
-    )
+    data = {
+        "downstream_upstream_url": "https://example.com/schedule.xml",
+        "downstream_interval": "10",
+        "downstream_checking_time": "always",
+        "downstream_discard_after": "",
+        "action": "save",
+    }
+    response = orga_client.post(url, data, follow=True)
+    assert response.status_code == 200
+    response = orga_client.post(url, data, follow=True)
     assert response.status_code == 200
     event.settings.flush()
     assert event.settings.downstream_upstream_url == "https://example.com/schedule.xml"
-    assert event.settings.downstream_interval == "10"
+    assert event.settings.downstream_interval == 10
+    with scopes_disabled():
+        log = ActivityLog.objects.select_related("event").get(
+            event=event, action_type="pretalx_downstream.settings.update"
+        )
+    assert "downstream_upstream_url" in log.data
+    assert str(log.display) == "The upstream sync settings have been modified."
 
 
 @pytest.mark.django_db
@@ -146,8 +167,12 @@ def test_orga_can_trigger_refresh(orga_client, event):
 
 
 @pytest.mark.django_db
-def test_settings_shows_last_pulled(orga_client, event):
-    event.settings.upstream_last_sync = "2024-01-15T10:00:00.000000+00:00"
+@pytest.mark.parametrize("key", ("downstream_last_sync", "upstream_last_sync"))
+@pytest.mark.parametrize(
+    "value", ("2024-01-15T10:00:00.000000+00:00", "2024-01-15T10:00:00+00:00")
+)
+def test_settings_shows_last_pulled(orga_client, event, key, value):
+    event.settings.set(key, value)
     url = reverse(SETTINGS_URL_NAME, kwargs={"event": event.slug})
     response = orga_client.get(url)
     assert response.status_code == 200
@@ -454,10 +479,19 @@ def test_empty_then_full_schedule_recovers(event):
 
 
 @pytest.mark.django_db
-def test_orga_trigger_refresh_handles_error(orga_client, event):
+@pytest.mark.parametrize(
+    "error",
+    (
+        RuntimeError("boom"),
+        urllib3.exceptions.MaxRetryError(None, "https://example.com/schedule.xml"),
+        ET.ParseError("not xml"),
+        AttributeError("'NoneType' object has no attribute 'text'"),
+    ),
+)
+def test_orga_trigger_refresh_handles_error(orga_client, event, error):
     url = reverse(SETTINGS_URL_NAME, kwargs={"event": event.slug})
     with patch("pretalx_downstream.views.task_refresh_upstream_schedule") as mock_task:
-        mock_task.apply_async.side_effect = RuntimeError("boom")
+        mock_task.apply_async.side_effect = error
         response = orga_client.post(
             url,
             {
@@ -523,7 +557,7 @@ def test_periodic_signal_skips_when_recently_pulled(event):
     event.settings.downstream_upstream_url = "https://example.com/schedule.xml"
     event.settings.downstream_checking_time = "always"
     event.settings.downstream_interval = 15
-    event.settings.upstream_last_sync = now().strftime("%Y-%m-%dT%H:%M:%S.%f%z")
+    event.settings.downstream_last_sync = now().replace(microsecond=0).isoformat()
     with patch(
         "pretalx_downstream.signals.task_refresh_upstream_schedule"
     ) as mock_task:
@@ -825,11 +859,114 @@ def _copied_event(event, plugin):
 @pytest.mark.django_db
 def test_event_copy_keeps_upstream_url_but_clears_sync_state(event):
     event.settings.downstream_upstream_url = "https://upstream.example.org/schedule.xml"
-    event.settings.upstream_last_sync = now().strftime("%Y-%m-%dT%H:%M:%S.%f%z")
+    event.settings.downstream_last_sync = now().isoformat()
     new_event = _copied_event(event, "pretalx_downstream")
     assert (
         new_event.settings.downstream_upstream_url
         == "https://upstream.example.org/schedule.xml"
     )
-    assert new_event.settings.upstream_last_sync is None
-    assert event.settings.upstream_last_sync
+    assert new_event.settings.downstream_last_sync is None
+    assert event.settings.downstream_last_sync
+
+
+@pytest.mark.django_db
+def test_task_compares_against_newest_result(event):
+    event.settings.downstream_upstream_url = "https://example.com/schedule.xml"
+    old = UpstreamResult.objects.create(event=event, content="old content")
+    new = UpstreamResult.objects.create(event=event, content=SAMPLE_XML)
+    with scopes_disabled():
+        UpstreamResult.objects.filter(pk=old.pk).update(
+            timestamp=new.timestamp - dt.timedelta(hours=1)
+        )
+    mock_response = MagicMock()
+    mock_response.status = 200
+    mock_response.data = SAMPLE_XML.encode()
+
+    with patch("pretalx_downstream.tasks.urllib3.request", return_value=mock_response):
+        task_refresh_upstream_schedule(event.slug)
+
+    with scope(event=event):
+        assert event.upstream_results.count() == 2
+    assert get_last_sync(event) is not None
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("language", "expected"),
+    (("<language>de</language>", "de"), ("<language/>", "en"), ("", "en")),
+)
+def test_process_frab_reads_language(event, language, expected):
+    root = ET.fromstring(SAMPLE_XML.replace("<language>en</language>", language))
+    with scope(event=event):
+        process_frab(root, event, release_new_version=False)
+    with scopes_disabled():
+        assert Submission.objects.get(event=event, code="AAAAAA").content_locale == (
+            expected
+        )
+
+
+@pytest.mark.django_db
+def test_process_frab_logs_imports(event):
+    with scope(event=event):
+        process_frab(ET.fromstring(SAMPLE_XML), event, release_new_version=False)
+        process_frab(
+            ET.fromstring(SAMPLE_XML.replace("Opening Talk", "Updated Talk")),
+            event,
+            release_new_version=False,
+        )
+    with scopes_disabled():
+        logs = list(
+            ActivityLog.objects.filter(
+                event=event, action_type__startswith="pretalx_downstream.submission"
+            )
+            .select_related("event")
+            .order_by("pk")
+        )
+    assert [log.action_type for log in logs] == [
+        "pretalx_downstream.submission.create",
+        "pretalx_downstream.submission.update",
+    ]
+    assert logs[1].data["changes"]["title"]["new"] == "Updated Talk"
+    assert str(logs[0].display) == (
+        "The session has been imported from the upstream schedule."
+    )
+
+
+@pytest.mark.django_db
+def test_periodic_signal_continues_after_failing_event(event):
+    with scopes_disabled():
+        other = Event.objects.create(
+            name="Other event",
+            slug="other",
+            email="orga@orga.org",
+            date_from=event.date_from,
+            date_to=event.date_to,
+            organiser=event.organiser,
+        )
+        initialise_event(other)
+        enable_plugin(other, "pretalx_downstream")
+        other.save()
+    for ev in (event, other):
+        ev.settings.downstream_upstream_url = "https://example.com/schedule.xml"
+        ev.settings.downstream_checking_time = "always"
+    with patch(
+        "pretalx_downstream.signals.task_refresh_upstream_schedule"
+    ) as mock_task:
+        mock_task.apply_async = MagicMock(
+            side_effect=[urllib3.exceptions.MaxRetryError(None, "url"), None]
+        )
+        refresh_upstream_schedule(sender=None)
+    assert mock_task.apply_async.call_count == 2
+
+
+@pytest.mark.django_db
+def test_periodic_signal_cleans_results_of_old_events(event):
+    with scopes_disabled():
+        event.date_from = dt.date.today() - dt.timedelta(days=60)
+        event.date_to = dt.date.today() - dt.timedelta(days=58)
+        event.save()
+    for i in range(5):
+        UpstreamResult.objects.create(event=event, content=f"content {i}")
+    refresh_upstream_schedule(sender=None)
+    with scope(event=event):
+        assert event.upstream_results.count() == 3

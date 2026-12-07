@@ -1,5 +1,3 @@
-import datetime as dt
-
 from django.contrib import messages
 from django.utils.translation import gettext_lazy as _
 from django.views.generic import FormView
@@ -8,7 +6,7 @@ from pretalx.common.ui import Button
 from pretalx.common.views.mixins import PermissionRequired
 
 from .forms import UpstreamSettingsForm
-from .tasks import task_refresh_upstream_schedule
+from .tasks import SYNC_ERRORS, get_last_sync, task_refresh_upstream_schedule
 
 
 class UpstreamSettings(PermissionRequired, FormView):
@@ -21,6 +19,13 @@ class UpstreamSettings(PermissionRequired, FormView):
 
     def form_valid(self, form):
         form.save()
+        if form.has_changed():
+            self.request.event.log_action(
+                "pretalx_downstream.settings.update",
+                person=self.request.user,
+                orga=True,
+                data={k: form.cleaned_data.get(k) for k in form.changed_data},
+            )
         return super().form_valid(form)
 
     def post(self, request, *args, **kwargs):
@@ -32,7 +37,7 @@ class UpstreamSettings(PermissionRequired, FormView):
                     args=(request.event.slug,), ignore_result=True
                 )
                 messages.success(request, _("Refreshing schedule …"))
-            except (OSError, RuntimeError) as e:
+            except SYNC_ERRORS as e:
                 messages.error(
                     request, _("Failure when processing remote schedule: ") + str(e)
                 )
@@ -47,11 +52,8 @@ class UpstreamSettings(PermissionRequired, FormView):
 
     def get_context_data(self, **kwargs):
         kwargs = super().get_context_data(**kwargs)
-        last_pulled = self.request.event.settings.upstream_last_sync
-        if last_pulled:
-            last_pulled = dt.datetime.strptime(last_pulled, "%Y-%m-%dT%H:%M:%S.%f%z")
         return {
-            "last_pulled": last_pulled,
+            "last_pulled": get_last_sync(self.request.event),
             "submit_buttons": [
                 Button(name="action", value="save"),
                 Button(

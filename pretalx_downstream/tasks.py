@@ -3,6 +3,7 @@ import hashlib
 import json
 from contextlib import suppress
 from logging import getLogger
+from xml.etree.ElementTree import ParseError
 
 import dateutil.parser
 import urllib3
@@ -27,6 +28,23 @@ from pretalx.submission.models import (
 from .models import ImportedSubmission, UpstreamResult
 
 logger = getLogger("pretalx_downstream")
+
+SYNC_ERRORS = (
+    AttributeError,
+    KeyError,
+    OSError,
+    ParseError,
+    RuntimeError,
+    ValueError,
+    urllib3.exceptions.HTTPError,
+)
+
+
+def get_last_sync(event):
+    value = event.settings.downstream_last_sync or event.settings.upstream_last_sync
+    if not value:
+        return None
+    return dt.datetime.fromisoformat(value)
 
 
 @app.task(name="pretalx_downstream.refresh_upstream_schedule")
@@ -58,7 +76,7 @@ def task_refresh_upstream_schedule(event_slug):
             )
 
         content = response.data.decode("utf-8", errors="replace")
-        last_result = event.upstream_results.order_by("timestamp").first()
+        last_result = event.upstream_results.order_by("-timestamp").first()
         m = hashlib.sha256()
         m.update(response.data)
         current_result = m.hexdigest()
@@ -68,7 +86,7 @@ def task_refresh_upstream_schedule(event_slug):
             logger.debug("checksum now: %s", current_result)
 
             if current_result == last_result.checksum:
-                event.settings.upstream_last_sync = now()
+                event.settings.downstream_last_sync = now()
                 return
 
         root = defusedxml.ElementTree.fromstring(content)
@@ -92,7 +110,7 @@ def task_refresh_upstream_schedule(event_slug):
         UpstreamResult.objects.create(
             event=event, schedule=schedule, changes=json.dumps(changes), content=content
         )
-        event.settings.upstream_last_sync = now()
+        event.settings.downstream_last_sync = now()
         logger.info("refreshed schedule of %s", event.slug)
 
 
@@ -107,11 +125,11 @@ def process_frab(root, event, release_new_version):
         for rm in day.findall("room"):
             guid = rm.attrib.get("guid")
             if guid:
-                room, _ = Room.objects.get_or_create(
+                room, _created = Room.objects.get_or_create(
                     event=event, guid=guid, defaults={"name": rm.attrib["name"]}
                 )
             else:
-                room, _ = Room.objects.get_or_create(
+                room, _created = Room.objects.get_or_create(
                     event=event, name=rm.attrib["name"]
                 )
             for talk in rm.findall("event"):
@@ -131,7 +149,9 @@ def process_frab(root, event, release_new_version):
             schedule = event.schedules.get(version=schedule_version)
         except (RuntimeError, Schedule.DoesNotExist) as e:
             raise RuntimeError(
-                f'Could not import "{event.name}" schedule version "{schedule_version}": {e}.'
+                _(
+                    'Could not import "{event}" schedule version "{version}": {error}.'
+                ).format(event=event.name, version=schedule_version, error=e)
             ) from e
 
         schedule.talks.update(is_visible=True)
@@ -154,12 +174,13 @@ def _create_user(name, event):
 
 def _get_changes(talk, optout, sub, fallback_locale=None):
     changes = {}
+    language = talk.find("language")
     change_tracking_data = {
         "title": talk.find("title").text,
         "do_not_record": optout,
         "content_locale": (
-            talk.find("language").text
-            if talk.find("language")
+            language.text
+            if language is not None and language.text
             else fallback_locale or "en"
         ),
     }
@@ -266,6 +287,15 @@ def _create_talk(*, talk, room, event):
 
     changes = _get_changes(talk, optout, sub, fallback_locale=event.locale)
     sub.save()
+    if created:
+        sub.log_action("pretalx_downstream.submission.create", orga=True)
+    elif changes:
+        sub.log_action(
+            "pretalx_downstream.submission.update",
+            orga=True,
+            old_data={key: change["old"] for key, change in changes.items()},
+            new_data={key: change["new"] for key, change in changes.items()},
+        )
 
     persons = talk.find("persons")
     if persons:

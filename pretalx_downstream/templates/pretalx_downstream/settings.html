@@ -6,7 +6,9 @@
     <form method="post">
         {% csrf_token %}
         {{ form }}
-        {% if last_pulled %}<p>Last automatic sync: {{ last_pulled|date:"SHORT_DATETIME_FORMAT" }}</p>{% endif %}
+        {% if last_pulled %}<p>
+                {% translate "Last automatic sync:" %} {{ last_pulled|date:"SHORT_DATETIME_FORMAT" }}
+            </p>{% endif %}
         {% include "orga/includes/submit_row.html" %}
     </form>
 {% endblock %}
